@@ -1,0 +1,64 @@
+name: Pull and Pack Docker Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_name:
+        description: '输入完整镜像名和Tag (例如: nvidia/cuda:13.5.1-cudnn-devel-ubuntu26.04)'
+        required: true
+        default: 'nvidia/cuda:13.5.1-cudnn-devel-ubuntu26.04'
+        type: string
+      platform:
+        description: '目标架构 (默认 linux/amd64，M芯片可选 linux/arm64)'
+        required: true
+        default: 'linux/amd64'
+        type: string
+
+jobs:
+  pull-and-release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: 1. 清理磁盘空间 (CUDA 镜像很大，必须先腾出空间)
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+          sudo docker system prune -af
+          df -h
+
+      - name: 2. 拉取 Docker 镜像
+        run: |
+          echo "正在拉取镜像: ${{ inputs.image_name }} (${{ inputs.platform }})"
+          docker pull --platform=${{ inputs.platform }} "${{ inputs.image_name }}"
+
+      - name: 3. 导出并分卷压缩 (每卷 1.8GB，防止超过 GitHub 单文件 2GB 限制)
+        id: pack
+        run: |
+          SAFE_NAME=$(echo "${{ inputs.image_name }}" | tr '/:' '_')
+          TAG_NAME="${SAFE_NAME}_$(date +%Y%m%d_%H%M%S)"
+          echo "release_tag=${TAG_NAME}" >> $GITHUB_OUTPUT
+          echo "file_prefix=${SAFE_NAME}" >> $GITHUB_OUTPUT
+
+          mkdir -p output
+          docker save "${{ inputs.image_name }}" | gzip -1 | split -b 1800M - "output/${SAFE_NAME}.tar.gz.part_"
+          ls -lh output/
+
+      - name: 4. 发布到 GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pack.outputs.release_tag }}
+          name: "Docker Image: ${{ inputs.image_name }}"
+          body: |
+            镜像名称: `${{ inputs.image_name }}`
+            平台架构: `${{ inputs.platform }}`
+            
+            **本地合并与导入命令：**
+            ```bash
+            cat \({{ steps.pack.outputs.file_prefix }}.tar.gz.part_* >\){{ steps.pack.outputs.file_prefix }}.tar.gz
+            docker load -i \${{ steps.pack.outputs.file_prefix }}.tar.gz
+            ```
+          files: output/*
